@@ -34,6 +34,7 @@ import fitz
 import numpy as np
 from pathlib import Path
 from collections import defaultdict
+from scipy.ndimage import median_filter
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -71,7 +72,7 @@ FLOODWAY_CSV = SCRIPT_DIR / 'fema_output' / 'floodway_data.csv'
 # Set to the full path of tesseract.exe if it is not on your system PATH.
 # Leave as None to use whichever tesseract is found on PATH.
 # Example (Windows): TESSERACT_CMD = r'C:\Program Files\Tesseract-OCR\tesseract.exe'
-TESSERACT_CMD = None
+TESSERACT_CMD = r'C:\Program Files\Tesseract-OCR\tesseract.exe'
 
 SCALE     = 300 / 72    # px per PDF pt — full-resolution render for diagnostics/calibration
 SAM_SCALE = 150 / 72    # px per PDF pt — SAM input (2× downsampled for speed)
@@ -129,6 +130,9 @@ OCR_ELV_ROW_FRAC = (0.05, 0.95)
 OCR_SCALE        = 150 / 72
 
 PAGE_RANGE = None      # (start, end) 1-based inclusive; None = all profile pages
+OVERWRITE   = True   # set False to skip pages whose CSV already exists (resume mode)
+UNET_BATCH  = 8      # tiles per forward pass — increase if GPU memory allows
+NAME_OCR_SCALE = 200 / 72   # render scale for stream-name OCR
 
 # Station clipping: how far (ft) outside the floodway XS range to allow.
 # Points outside [dist_min - STATION_CLIP_BUFFER, dist_max + STATION_CLIP_BUFFER]
@@ -516,12 +520,13 @@ def get_axis_calibration_text(page, media_w, media_h):
     return np.polyfit(sta_arr[:, 1], sta_arr[:, 0], 1), np.polyfit(elv_arr[:, 1], elv_arr[:, 0], 1)
 
 
-def get_axis_calibration_ocr(page):
+def get_axis_calibration_ocr(page, img=None):
     """OCR-based calibration for pages with vectorized (non-selectable) text."""
-    pix = page.get_pixmap(matrix=fitz.Matrix(OCR_SCALE, OCR_SCALE))
-    img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
-    if pix.n == 4:
-        img = img[:, :, :3]
+    if img is None:
+        pix = page.get_pixmap(matrix=fitz.Matrix(OCR_SCALE, OCR_SCALE))
+        img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+        if pix.n == 4:
+            img = img[:, :, :3]
     H, W = img.shape[:2]
 
     sr0, sr1 = int(OCR_STA_ROW_FRAC[0] * H), int(OCR_STA_ROW_FRAC[1] * H)
@@ -580,12 +585,12 @@ def get_axis_calibration_ocr(page):
     return np.polyfit(sta_arr[:, 1], sta_arr[:, 0], 1), np.polyfit(elv_arr[:, 1], elv_arr[:, 0], 1)
 
 
-def get_axis_calibration(page, media_w, media_h):
+def get_axis_calibration(page, media_w, media_h, img_ocr=None):
     """Try PDF text first, then OCR fallback."""
     result = get_axis_calibration_text(page, media_w, media_h)
     if result[0] is not None:
         return result[0], result[1], 'text'
-    result = get_axis_calibration_ocr(page)
+    result = get_axis_calibration_ocr(page, img=img_ocr)
     if result[0] is not None:
         return result[0], result[1], 'ocr'
     return None, None, None
@@ -663,38 +668,43 @@ def segment_streambed_unet(img_arr, chart_bbox, unet_model, crop_h, crop_w):
         row_starts.append(max(0, H - crop_h))
     row_centers = [r + crop_h // 2 for r in row_starts]
 
+    # Collect all sliding-window tiles, then run in batches for efficiency
+    tiles, positions = [], []
+    for rc in row_centers:
+        r0 = max(0, rc - crop_h // 2)
+        r1 = r0 + crop_h
+        if r1 > H:
+            r1 = H; r0 = max(0, r1 - crop_h)
+
+        c0 = 0
+        while c0 < W:
+            c1 = c0 + crop_w
+            if c1 > W:
+                c0 = max(0, W - crop_w); c1 = W
+
+            window = crop_full[r0:r1, c0:c1]
+            pad_h  = crop_h - window.shape[0]
+            pad_w  = crop_w - window.shape[1]
+            if pad_h > 0 or pad_w > 0:
+                window = np.pad(window, ((0, pad_h), (0, pad_w), (0, 0)), mode='reflect')
+
+            tiles.append(window.transpose(2, 0, 1).astype(np.float32))
+            positions.append((r0, r1, c0, c1))
+
+            if c1 >= W:
+                break
+            c0 += stride_w
+
     with torch.no_grad():
-        for rc in row_centers:
-            r0 = max(0, rc - crop_h // 2)
-            r1 = r0 + crop_h
-            if r1 > H:
-                r1 = H; r0 = max(0, r1 - crop_h)
-
-            c0 = 0
-            while c0 < W:
-                c1 = c0 + crop_w
-                if c1 > W:
-                    c0 = max(0, W - crop_w); c1 = W
-
-                window = crop_full[r0:r1, c0:c1]   # may be smaller at edges
-                pad_h  = crop_h - window.shape[0]
-                pad_w  = crop_w - window.shape[1]
-                if pad_h > 0 or pad_w > 0:
-                    window = np.pad(window, ((0, pad_h), (0, pad_w), (0, 0)), mode='reflect')
-
-                tensor = torch.from_numpy(window.transpose(2, 0, 1)).unsqueeze(0)
-                logits = unet_model(tensor)          # (1, 1, crop_h, crop_w)
-                probs  = torch.sigmoid(logits).squeeze().numpy()
-
-                # Write back (excluding padding)
+        for i in range(0, len(tiles), UNET_BATCH):
+            batch   = torch.from_numpy(np.stack(tiles[i:i + UNET_BATCH]))
+            probs_b = torch.sigmoid(unet_model(batch)).squeeze(1).numpy()
+            for j, (r0, r1, c0, c1) in enumerate(positions[i:i + UNET_BATCH]):
+                probs   = probs_b[j]
                 valid_h = min(r1 - r0, H - r0)
                 valid_w = min(c1 - c0, W - c0)
                 prob_sum[r0:r0+valid_h, c0:c0+valid_w] += probs[:valid_h, :valid_w]
                 count_map[r0:r0+valid_h, c0:c0+valid_w] += 1.0
-
-                if c1 >= W:
-                    break
-                c0 += stride_w
 
     count_map = np.maximum(count_map, 1.0)
     prob_map  = prob_sum / count_map
@@ -786,7 +796,7 @@ else:
         print(f'WARN: FLOODWAY_CSV not found at {FLOODWAY_CSV} — station clipping disabled')
 
 
-def extract_stream_name_from_page(page):
+def extract_stream_name_from_page(page, img_name=None):
     """
     Extract the stream name from the PDF page and match it against floodway
     stream names.  Tries selectable text first; falls back to full-page OCR
@@ -806,10 +816,12 @@ def extract_stream_name_from_page(page):
         try:
             import pytesseract
             from PIL import Image as PILImage
-            NAME_OCR_SCALE = 200 / 72   # higher res needed to read stream name reliably
-            pix = page.get_pixmap(matrix=fitz.Matrix(NAME_OCR_SCALE, NAME_OCR_SCALE))
-            img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
-                pix.height, pix.width, pix.n)[:, :, :3]
+            if img_name is not None:
+                img = img_name
+            else:
+                pix = page.get_pixmap(matrix=fitz.Matrix(NAME_OCR_SCALE, NAME_OCR_SCALE))
+                img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+                    pix.height, pix.width, pix.n)[:, :, :3]
             H_img, W_img = img.shape[:2]
 
             keywords = {'DRAIN', 'CREEK', 'BRANCH', 'DITCH', 'RIVER', 'SLOUGH', 'TRIBUTARY'}
@@ -1093,8 +1105,19 @@ for pdf_path in _pdf_list:
             mb      = page.mediabox
             media_w, media_h = mb.width, mb.height
 
-            # Render at SAM_SCALE for segmentation
-            img_sam = render_page(page, SAM_SCALE)
+            # Render once at full SCALE; derive lower-res images by downsampling.
+            # This eliminates 2-3 redundant fitz renders per page.
+            img_full = render_page(page, SCALE)
+            img_sam  = cv2.resize(img_full,
+                                  None,
+                                  fx=SAM_SCALE / SCALE,
+                                  fy=SAM_SCALE / SCALE,
+                                  interpolation=cv2.INTER_AREA)
+            img_name_ocr = cv2.resize(img_full,
+                                      None,
+                                      fx=NAME_OCR_SCALE / SCALE,
+                                      fy=NAME_OCR_SCALE / SCALE,
+                                      interpolation=cv2.INTER_AREA)
             H_sam, W_sam = img_sam.shape[:2]
 
             # Detect chart boundary in the SAM-scale image
@@ -1104,10 +1127,14 @@ for pdf_path in _pdf_list:
             if not is_profile_chart(img_sam, chart_bbox_sam):
                 continue
 
+            stem = f'{pdf_path.stem}_p{pg_num:03d}'
+            if not OVERWRITE and (OUTD / f'{stem}_streambed.csv').exists():
+                continue
+
             print(f'\n--- page {pg_num} (media={media_w:.0f}x{media_h:.0f}) ---')
 
             # Axis calibration (uses full SCALE / OCR_SCALE internally)
-            sta_coeff, elv_coeff, cal_method = get_axis_calibration(page, media_w, media_h)
+            sta_coeff, elv_coeff, cal_method = get_axis_calibration(page, media_w, media_h, img_ocr=img_sam)
             if sta_coeff is None:
                 print('  WARN: axis calibration failed — skipping')
                 continue
@@ -1139,11 +1166,9 @@ for pdf_path in _pdf_list:
             cols = np.array(sorted(envelope_full.keys()), dtype=float)
             rows = np.array([envelope_full[int(c)] for c in cols], dtype=float)
 
-            # Median smoother (reflect padding to avoid edge lock-in)
+            # Median smoother
             if len(rows) > 7:
-                pad    = 3
-                padded = np.pad(rows, pad, mode='reflect')
-                rows   = np.array([np.median(padded[i:i+7]) for i in range(len(rows))])
+                rows = median_filter(rows, size=7, mode='reflect')
 
             # Outlier filter: remove points that jump UP (smaller row = higher on chart)
             # relative to the local rolling median — these are the model latching onto a
@@ -1152,10 +1177,7 @@ for pdf_path in _pdf_list:
             if len(rows) > 51:
                 OUTL_WIN = 101
                 OUTL_THR = 25   # pixels above local median → outlier
-                half = OUTL_WIN // 2
-                padded_r = np.pad(rows, half, mode='edge')
-                local_med = np.array([np.median(padded_r[i:i + OUTL_WIN])
-                                      for i in range(len(rows))])
+                local_med = median_filter(rows, size=OUTL_WIN, mode='nearest')
                 # row < local_med - threshold means the point is ABOVE the median line
                 keep = rows >= local_med - OUTL_THR
                 if keep.sum() >= 2:
@@ -1174,7 +1196,7 @@ for pdf_path in _pdf_list:
             elevations = elevations[sort_idx]
 
             # Clip to floodway XS station range
-            page_stream = extract_stream_name_from_page(page)
+            page_stream = extract_stream_name_from_page(page, img_name=img_name_ocr)
             if page_stream == '__UNREGISTERED__':
                 print('  Stream: unregistered (not in floodway table) — using flood profile extent')
             elif page_stream:
@@ -1205,13 +1227,10 @@ for pdf_path in _pdf_list:
             print(f'  Station range:   {stations.min():.0f} - {stations.max():.0f} ft')
             print(f'  Elevation range: {elevations.min():.1f} - {elevations.max():.1f} ft')
 
-            stem     = f'{pdf_path.stem}_p{pg_num:03d}'
             csv_path = OUTD / f'{stem}_streambed.csv'
             pd.DataFrame({'station_ft': stations, 'elevation_ft': elevations}).to_csv(
                 csv_path, index=False, float_format='%.2f')
 
-            # Diagnostic overlay on full-scale render
-            img_full = render_page(page, SCALE)
             fig, ax = plt.subplots(figsize=(16, 7))
             ax.imshow(img_full)
             ax.scatter(cols, rows, s=1, c='red', linewidths=0, label=f'streambed ({backend_label})')
