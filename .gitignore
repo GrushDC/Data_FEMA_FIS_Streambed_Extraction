@@ -1,0 +1,34 @@
+# Generated outputs
+fema_output/
+fis_profiles/
+training_data/images/
+training_data/masks/
+
+# Model checkpoints (too large for git — distribute separately)
+*.pth
+
+# Local control / data files
+*.xlsx
+*.csv
+*.gpkg
+*.geojson
+*.gdb/
+
+# Development / diagnostic probe scripts
+_probe_*.py
+_overlay_*.py
+_discover_*.py
+_render_*.py
+_zoom_*.py
+_check_*.py
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.eggs/
+*.egg-info/
+
+# OS
+.DS_Store
+Thumbs.db

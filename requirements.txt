@@ -1,0 +1,12 @@
+streamlit>=1.35.0
+pdfplumber>=0.11.0
+requests>=2.31.0
+pandas>=2.0.0
+numpy>=1.24.0
+matplotlib>=3.8.0
+openpyxl>=3.1.0
+# Optional — chart digitization (requires Poppler on PATH for pdf2image)
+pdf2image>=1.17.0
+opencv-python-headless>=4.9.0
+pytesseract>=0.3.10
+Pillow>=10.0.0
